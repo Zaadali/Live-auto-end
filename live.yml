@@ -1,0 +1,64 @@
+name: Daily YouTube Live
+on:
+  schedule:
+    - cron: "*/15 * * * *"    # har 15 minute chhota check (10 second). Asal waqt Variables mein hai
+  workflow_dispatch:
+    inputs:
+      start_now:
+        description: "Abhi foran shuru karo"
+        type: boolean
+        default: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    permissions: { actions: read }
+    outputs:
+      go: ${{ steps.g.outputs.go }}
+      target: ${{ steps.g.outputs.target }}
+    steps:
+      - id: g
+        env:
+          GH_TOKEN: ${{ github.token }}
+          START_TIME_PKT: ${{ vars.START_TIME_PKT }}
+          MANUAL_NOW: ${{ inputs.start_now }}
+        run: |
+          START="${START_TIME_PKT:-08:00}"; now="${FAKE_NOW:-$(date +%s)}"
+          if [ "$MANUAL_NOW" = "true" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; echo "target=$now" >> "$GITHUB_OUTPUT"; exit 0; fi
+          target=""
+          for d in yesterday today tomorrow; do
+            t=$(TZ=Asia/Karachi date -d "$d $START" +%s) || continue
+            diff=$((t - now))
+            if [ "$diff" -ge -1200 ] && [ "$diff" -lt 3600 ]; then target=$t; fi
+          done
+          if [ -z "$target" ]; then echo "Abhi $START PKT ka waqt nahi, skip"; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          older=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow live.yml --status in_progress --json databaseId -q "[.[] | select(.databaseId < ${GITHUB_RUN_ID:-0})] | length" 2>/dev/null || echo 0)
+          if [ "${older:-0}" -gt 0 ]; then echo "Pehle se live chal rahi hai, skip"; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "go=true" >> "$GITHUB_OUTPUT"; echo "target=$target" >> "$GITHUB_OUTPUT"
+          wait=$((target - now - 420)); [ "$wait" -gt 0 ] && echo "Shuru hone mein ${wait}s baqi" && sleep "$wait"; exit 0
+
+  session1:
+    needs: gate
+    if: ${{ needs.gate.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env: { DURATION_SEC: "18000", CHROME_PATH: /usr/bin/google-chrome }
+    steps:
+      - run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb ffmpeg espeak-ng python3-pip
+          pip install --quiet edge-tts || true
+          npm install --no-save --no-audit --no-fund playwright-core@1.49.1
+      - name: Wait for start time
+        run: |
+          target=${{ needs.gate.outputs.target }}; now=$(date +%s)
+          if [ "$now" -lt "$target" ]; then echo "Shuru hone mein $((target - now))s"; sleep $((target - now)); fi
+      - name: Stream (5h AUTO END, 5h35m FIX END)
+        env: { STREAM_KEY: "${{ secrets.YT_STREAM_KEY }}" }
+        run: |
+          cap=$(( JOB_START + 21300 - $(date +%s) )); [ "$cap" -gt 20100 ] && cap=20100
+          HARD_CAP_SEC=$cap node run.js
